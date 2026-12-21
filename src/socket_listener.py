@@ -45,13 +45,14 @@ class SocketListener:
 
                 with state_manager.global_state_mutex:
                     try:
-                        state_manager.global_state_manager.state.read_from_json(j)
+                        state_manager.global_state_manager.push_live_json(
+                            j,
+                            recv_time,
+                            recv_time - prev_recv_time,
+                        )
                     except:
                         print("ERROR reading received JSON:")
                         traceback.print_exc()
-
-                    state_manager.global_state_manager.state.recv_time = recv_time
-                    state_manager.global_state_manager.state.recv_interval = recv_time - prev_recv_time
 
                 prev_recv_time = time.time()
 

@@ -147,11 +147,19 @@ class CarState:
 
         self.controls: ControllerInputs = ControllerInputs()
 
-        self.boost_amount: float = 0  # From 0 to 100
+        self.boost_amount: float = 0  # From 0 to 1
         self.is_boosting = False
         self.on_ground: bool = False
+        self.ball_touched: bool = False
         self.has_flipped_or_double_jumped: bool = False
+        self.is_flipping: bool = False
+        self.wavedashed: bool = False
         self.is_demoed: bool = False
+        self.events: dict = {}
+        self.rewards: dict = {}
+        self.reward_order: list = []
+        self.total_reward: float = 0.0
+        self.has_rewards: bool = False
 
     def read_from_json(self, j):
         self.team_num = j["team_num"]
@@ -161,12 +169,58 @@ class CarState:
         if not (j.get("controls") is None):
             self.controls.read_from_json(j["controls"])
 
+        prev_on_ground = self.on_ground
+        prev_flipping = self.is_flipping
+
         self.is_boosting = j["boost_amount"] < self.boost_amount
         self.boost_amount = j["boost_amount"]
         self.on_ground = j["on_ground"]
+        self.ball_touched = bool(j.get("ball_touched", False))
         if not (j.get("has_flipped_or_double_jumped") is None):
             self.has_flipped_or_double_jumped = j["has_flipped_or_double_jumped"]
+        self.is_flipping = bool(j.get("is_flipping", False))
         self.is_demoed = j["is_demoed"]
+
+        raw_events = j.get("events")
+        self.events = dict(raw_events) if isinstance(raw_events, dict) else {}
+
+        raw_rewards = j.get("rewards")
+        self.has_rewards = isinstance(raw_rewards, dict)
+        if self.has_rewards:
+            self.rewards = {str(k): float(v) for k, v in raw_rewards.items()}
+            order = j.get("reward_order")
+            self.reward_order = [str(x) for x in order] if isinstance(order, list) else list(self.rewards.keys())
+            self.total_reward = float(j.get("total_reward", sum(self.rewards.values())))
+        else:
+            self.rewards = {}
+            self.reward_order = []
+            self.total_reward = float(j.get("total_reward", 0.0))
+
+        if self.phys.is_teleporting():
+            self.wavedashed = False
+        elif "wavedashed" in j:
+            self.wavedashed = bool(j["wavedashed"])
+        else:
+            self.wavedashed = bool(self.on_ground and prev_flipping and not prev_on_ground)
+
+
+def format_car_labels(car_states):
+    team_counts = [0, 0]
+    for car in car_states:
+        if 0 <= car.team_num <= 1:
+            team_counts[car.team_num] += 1
+    team_seen = [0, 0]
+    labels = []
+    for car in car_states:
+        if car.team_num == 0:
+            team_seen[0] += 1
+            labels.append("Blue" if team_counts[0] <= 1 else f"Blue {team_seen[0]}")
+        elif car.team_num == 1:
+            team_seen[1] += 1
+            labels.append("Orange" if team_counts[1] <= 1 else f"Orange {team_seen[1]}")
+        else:
+            labels.append(f"Car {len(labels) + 1}")
+    return labels
 
 # From RLGym
 default_boost_pad_locations = (
@@ -214,6 +268,8 @@ class GameState:
         self.recv_interval = -1
 
         self.gamemode = None
+        self.goal_scored: bool = False
+        self.scoring_team: int = -1
         self.render_state = RenderState()
 
     def is_boost_big(self, idx):
@@ -250,10 +306,9 @@ class GameState:
         else:
             self.boost_pad_states = None
 
-        if not (j.get("gamemode") is None):
-            self.gamemode = j["gamemode"].lower()
-        else:
-            self.gamemode = "soccar"
+        self.gamemode = j["gamemode"].lower() if not (j.get("gamemode") is None) else "soccar"
+        self.goal_scored = bool(j.get("goal_scored", False))
+        self.scoring_team = int(j.get("scoring_team", -1))
 
         self.render_state = RenderState()
         if not (j.get("render") is None):

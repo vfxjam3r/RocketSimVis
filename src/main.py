@@ -2,6 +2,7 @@ import os
 import math
 import random
 import threading
+import time
 import sys 
 import argparse
 import copy
@@ -12,10 +13,11 @@ from shaders import *
 from arena_shaders import *
 from socket_listener import SocketListener
 from state_manager import *
+from states import RenderState, format_car_labels
 from ribbon import *
 from outline_renderer import OutlineRenderer
 import ui
-from ui import get_ui, QUIBarWidget, QRSVWindow
+from ui import get_ui, get_boost_hud, get_playback_bar, get_scoreboard, QUIBarWidget, QRSVWindow
 from config import Config, ConfigVal
 
 import moderngl
@@ -33,6 +35,8 @@ from OpenGL.GLU import *
 
 import numpy as np
 
+import pyrr
+import pyrr.vector3
 from pyrr import Quaternion, Matrix33, Matrix44, Vector3, Vector4
 
 import pywavefront
@@ -56,10 +60,15 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
         self.fps_counter = 0
         self.last_fps = 0
         self.prev_state = None # type: GameState
+        self._last_hud_time = 0.0
+        self._bound_texture = None
+        self._identity_mat = Matrix44.identity().astype('f4')
+        self._last_global_color = None
+        self._boost_pad_mats = {}
 
         ########################################################################
 
-        self.samples = 4
+        self.samples = 0
 
         fmt = QtOpenGL.QGLFormat()
         fmt.setVersion(3, 3)
@@ -147,8 +156,8 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
 
         # Make ribbon mesh
         self.ribbon_max_verts = 1000
-        self.ribbon_verts = np.random.randn(self.ribbon_max_verts * 3) * 100
-        self.ribbon_vbo = self.ctx.buffer(self.ribbon_verts.astype('f4'))
+        self.ribbon_verts = np.zeros((self.ribbon_max_verts, 3), dtype='f4')
+        self.ribbon_vbo = self.ctx.buffer(self.ribbon_verts.tobytes())
         self.ribbon_vao = self.ctx.simple_vertex_array(self.prog, self.ribbon_vbo, "in_position")
         self.vaos['ribbon'] = self.ribbon_vao
 
@@ -163,6 +172,8 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
 
         # Auto-enable multisampling if we have multiple samples
         self.ctx.multisample = self.samples > 1
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
 
         ############################################
 
@@ -178,10 +189,13 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
     def render_model(self,
                      pos, forward, up,
                      model_name, texture, scale = 1.0, global_color = None,
-                     mode = moderngl.TRIANGLES, outline_color: Vector3 = None, vert_amount = None):
+                     mode = moderngl.TRIANGLES, outline_color: Vector3 = None, vert_amount = None,
+                     model_mat_f4 = None):
 
-        if pos is None:
-            model_mat = Matrix44.identity()
+        if model_mat_f4 is not None:
+            mat_f4 = model_mat_f4
+        elif pos is None:
+            mat_f4 = self._identity_mat
         else:
             pos = Vector3(pos)
             forward = Vector3(forward)
@@ -192,45 +206,50 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
             right *= scale
             up *= scale
 
-            model_mat = Matrix44([
-                forward[0], forward[1], forward[2], 0,
-                -right[0], -right[1], -right[2], 0,
-                up[0], up[1], up[2], 0,
-                pos[0], pos[1], pos[2], 1
-            ])
+            mat_f4 = np.array([
+                forward[0], forward[1], forward[2], 0.0,
+                -right[0], -right[1], -right[2], 0.0,
+                up[0], up[1], up[2], 0.0,
+                pos[0], pos[1], pos[2], 1.0
+            ], dtype='f4')
 
-        self.pr_m_model.write(model_mat.astype('f4'))
-        self.pra_m_model.write(model_mat.astype('f4'))
-
-        if global_color is None:
-            global_color = Vector4((0, 0, 0, 0))
-        self.pr_global_color.write(global_color.astype('f4'))
-
-        if texture is not None:
-            texture.use()
+        is_arena = (model_name == 'ArenaMeshCustom.obj')
+        if is_arena:
+            self.pra_m_model.write(mat_f4)
         else:
-            self.t_none.use()
+            self.pr_m_model.write(mat_f4)
+            gc_tuple = (0.0, 0.0, 0.0, 0.0) if global_color is None else (float(global_color[0]), float(global_color[1]), float(global_color[2]), float(global_color[3]))
+            if gc_tuple != self._last_global_color:
+                self.pr_global_color.write(np.array(gc_tuple, dtype='f4'))
+                self._last_global_color = gc_tuple
 
-        self.ctx.screen.use()
+        tex = texture if texture is not None else self.t_none
+        if tex is not self._bound_texture:
+            tex.use()
+            self._bound_texture = tex
+
         self.vaos[model_name].render(mode, vertices=(-1 if (vert_amount is None) else vert_amount))
 
-        if outline_color is not None:
+        if outline_color is not None and self.outline_renderer is not None:
             self.outline_renderer.use_framebuf()
-            self.outline_renderer.pr_m_model.write(model_mat.astype('f4'))
+            self.outline_renderer.pr_m_model.write(mat_f4)
             self.outline_renderer.pr_color.write(Vector4((outline_color.x, outline_color.y, outline_color.z, 1)).astype('f4'))
             self.outline_renderer.vaos[model_name].render(mode)
+            self.ctx.screen.use()
 
     def render_ribbon(self, ribbon: RibbonEmitter, camera_pos, lifetime, width, start_taper_time, color):
-        if len(ribbon.points) == 0:
+        if len(ribbon.points) < 2:
             return
-
-        vertices = []
 
         first_point = ribbon.points[0]
         cam_to_ribbon_dir = safe_normalize(-(first_point.pos - camera_pos))
         ribbon_away_dir = safe_normalize(first_point.vel)
         ribbon_sideways_dir = ribbon_away_dir.cross(cam_to_ribbon_dir)
 
+        buf = self.ribbon_verts
+        count = 0
+        max_verts = self.ribbon_max_verts
+        sx, sy, sz = float(ribbon_sideways_dir[0]), float(ribbon_sideways_dir[1]), float(ribbon_sideways_dir[2])
         for point in ribbon.points: # type: RibbonPoint
             if not point.connected:
                 continue
@@ -238,33 +257,38 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
             if point.time_active < start_taper_time:
                 width_scale = point.time_active / start_taper_time
             else:
-                width_scale = 1 - (point.time_active / lifetime)
+                width_scale = 1.0 - (point.time_active / lifetime)
 
-            offset = ribbon_sideways_dir * width * width_scale
-            for i in range(2):
-                offset_scale = 1 if (i == 1) else -1
-                vertex_pos = point.pos + (offset * offset_scale)
-                if len(vertices) < self.ribbon_max_verts:
-                    vertices.append(vertex_pos)
-                else:
-                    break
+            ox = sx * width * width_scale
+            oy = sy * width * width_scale
+            oz = sz * width * width_scale
+            px, py, pz = float(point.pos[0]), float(point.pos[1]), float(point.pos[2])
+            if count + 2 > max_verts:
+                break
+            buf[count, 0] = px - ox
+            buf[count, 1] = py - oy
+            buf[count, 2] = pz - oz
+            buf[count + 1, 0] = px + ox
+            buf[count + 1, 1] = py + oy
+            buf[count + 1, 2] = pz + oz
+            count += 2
 
-        if len(vertices) > 0:
-            while len(vertices) < self.ribbon_max_verts:
-                vertices.append(vertices[-1])
-        else:
+        if count < 4:
             return
 
-        self.ribbon_vbo.write(np.array(vertices).astype('f4'), 0)
+        self.ribbon_vbo.write(buf[:count].tobytes(), 0)
 
+        self.ctx.enable(moderngl.BLEND)
         glDisable(GL_CULL_FACE)
         self.render_model(
             None, None, None,
             "ribbon", self.t_none, scale=20,
             global_color=color,
-            mode=moderngl.TRIANGLE_STRIP
+            mode=moderngl.TRIANGLE_STRIP,
+            vert_amount=count
         )
         glEnable(GL_CULL_FACE)
+        self.ctx.disable(moderngl.BLEND)
 
     def calc_camera_state(self, state, interp_ratio, delta_time):
         pos = Vector3((-4000, 0, 1000))
@@ -360,18 +384,23 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
 
         if int(cur_time) > int(self.last_render_time):
             self.last_fps = self.fps_counter
-            self.fps_counter = 2
+            self.fps_counter = 0
 
         self.last_render_time = cur_time
 
         self.update()
 
     def render(self, total_time, delta_time, width, height):
+        cur_time = time.time()
         with global_state_mutex:
-            if not global_state_manager.state.ball_state.has_rot:
-                global_state_manager.state.ball_state.rotate_with_ang_vel(delta_time)
+            snapshot, need_send_play = global_state_manager.get_render_snapshot(cur_time, delta_time)
+        if need_send_play:
+            send_sim_control({"cmd": "play"})
 
-            state = copy.deepcopy(global_state_manager.state)
+        state = snapshot.state
+        interp_ratio = snapshot.interp_ratio
+        ribbon_dt = 0.0 if snapshot.is_paused else (delta_time * snapshot.playback_speed)
+
         self.prev_state = state
         self.spectate_count = len(state.car_states)
 
@@ -381,23 +410,24 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
             else:
                 self.car_ribbons.pop()
 
-        cur_time = time.time()
-        interp_interval = max(state.recv_interval, 1e-6)
-        interp_ratio = min(max((cur_time - state.recv_time) / interp_interval, 0), 1)
+        if snapshot.jumped:
+            self.ball_ribbon.points.clear()
+            for ribbon in self.car_ribbons:
+                ribbon.points.clear()
 
         if not (self.outline_renderer is None):
             self.outline_renderer.clear()
 
+        self.ctx.screen.use()
+        self._bound_texture = None
+        self._last_global_color = None
         self.ctx.clear(0, 0, 0)
         self.ctx.enable(moderngl.DEPTH_TEST)
-        self.ctx.enable(moderngl.BLEND)
+        self.ctx.disable(moderngl.BLEND)
 
         self.ctx.cull_face = "back"
         self.ctx.front_face = "cw"
         self.ctx.enable(moderngl.CULL_FACE)
-
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) # Normal blending
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR) # Use linear interpolation of pixels for supersampling
 
         camera_pos, camera_target_pos, camera_fov = self.calc_camera_state(state, interp_ratio, delta_time)
         proj = Matrix44.perspective_projection(camera_fov, -width/height, 0.1, 50 * 1000.0)
@@ -419,8 +449,16 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
 
                 is_active = state.boost_pad_states[i]
 
-                pos = state.boost_pad_locations[i].copy()
-                pos.z = 0
+                mat = self._boost_pad_mats.get(i)
+                if mat is None:
+                    pos = state.boost_pad_locations[i]
+                    mat = np.array([
+                        2.5, 0.0, 0.0, 0.0,
+                        0.0, 2.5, 0.0, 0.0,
+                        0.0, 0.0, 2.5, 0.0,
+                        float(pos[0]), float(pos[1]), 0.0, 1.0
+                    ], dtype='f4')
+                    self._boost_pad_mats[i] = mat
 
                 model_name = "BoostPad"
                 model_name += "_Big_" if is_big else "_Small_"
@@ -428,10 +466,10 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
                 model_name += ".obj"
 
                 self.render_model(
-                    pos, Vector3((1, 0, 0)), Vector3((0, 0, 1)),
+                    None, None, None,
                     model_name,
                     self.t_boostpad,
-                    scale=2.5,
+                    model_mat_f4=mat,
                 )
 
         if True: # Render ball
@@ -456,7 +494,7 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
                     ball_pos,
                     Vector3((100,0,0)),
                     ribbon_lifetime,
-                    delta_time
+                    ribbon_dt
                 )
 
                 if ball_phys.is_teleporting():
@@ -500,7 +538,7 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
                         ribbon_emit_pos,
                         ribbon_vel,
                         RIBBON_LIFETIME,
-                        delta_time
+                        ribbon_dt
                     )
 
                     if car_state.phys.is_teleporting():
@@ -538,6 +576,7 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
             self.lines_vbo.write(vertices_flat.astype('f4'))
 
             self.ctx.disable(moderngl.DEPTH_TEST)
+            self.ctx.enable(moderngl.BLEND)
 
             self.render_model(
                 None, None, None,
@@ -545,17 +584,35 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
                 mode=GL_LINES,
                 vert_amount=num_verts
             )
+            self.ctx.disable(moderngl.BLEND)
             self.ctx.enable(moderngl.DEPTH_TEST)
 
         ###########################################
 
-        ui_text = ""
-        ui_text += "Render FPS: {}".format(self.last_fps) + "\n"
-        ui_text += "Connected: {}".format(state.recv_time > 0) + "\n"
-        if state.recv_interval > 0:
-            ui_text += "Network rate: {:.2f}fps".format(1 / state.recv_interval) + "\n"
-        ui_text += "Ball speed: {:.2f}kph".format(state.ball_state.prev_vel.length * (9 / 250)) + "\n"
-        get_ui().set_text(ui_text)
+        if cur_time - self._last_hud_time >= (1.0 / 15.0):
+            self._last_hud_time = cur_time
+            car_labels = format_car_labels(state.car_states)
+
+            ui_text = ""
+            ui_text += "Render FPS: {}".format(self.last_fps) + "\n"
+            ui_text += "Connected: {}".format(state.recv_time > 0) + "\n"
+            if state.recv_interval > 0:
+                ui_text += "Network rate: {:.2f}fps".format(1 / state.recv_interval) + "\n"
+            ui_text += "Ball speed: {:.2f}kph".format(state.ball_state.prev_vel.length * (9 / 250)) + "\n"
+            for idx, car in enumerate(state.car_states):
+                pct = max(0, min(100, round(float(car.boost_amount) * 100.0)))
+                prefix = "> " if idx == self.spectate_idx else ""
+                ui_text += "{}{} boost: {}".format(prefix, car_labels[idx], pct) + "\n"
+            get_ui().set_text(ui_text.rstrip("\n"))
+            boost_hud = get_boost_hud()
+            if boost_hud is not None:
+                boost_hud.update_cars(state.car_states, self.spectate_idx, car_labels)
+            playback_bar = get_playback_bar()
+            if playback_bar is not None:
+                playback_bar.update_from_snapshot(snapshot)
+            scoreboard = get_scoreboard()
+            if scoreboard is not None:
+                scoreboard.update_from_snapshot(snapshot)
 
         ###########################################
 
@@ -573,8 +630,25 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
                 self.spectate_idx = -1
 
     def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Space:
+            with global_state_mutex:
+                global_state_manager.toggle_pause()
+            event.accept()
+            return
+        if key == Qt.Key_Left:
+            with global_state_mutex:
+                global_state_manager.step_frames(-1)
+            event.accept()
+            return
+        if key == Qt.Key_Right:
+            with global_state_mutex:
+                global_state_manager.step_frames(1)
+            event.accept()
+            return
+
         # Switch to player closest to ball
-        if event.key() == Qt.Key_P:
+        if key == Qt.Key_P:
             if not (self.prev_state is None):
                 closest_idx = -1
                 closest_dist = 100_000
@@ -586,6 +660,7 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
                         closest_dist = dist_to_ball
 
                 self.spectate_idx = closest_idx
+            event.accept()
 
 
 g_socket_listener = None
